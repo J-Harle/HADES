@@ -26,7 +26,7 @@ Options:
 - `--detonation-properties` / `-det` – Predict the detonation pressures and velocities of all `-g` or `-i`. <br>
 
 Example usage: 
-`python hades.py -g 5000 -opt -v -s` <br>
+`hades -g 5000 -opt -v -s` <br>
 This will generate 5000 molecules and optimise, then perform a frequency calculation and subsequently predict the impact sensitivity of the molecules.
 
 ## Things to note:
