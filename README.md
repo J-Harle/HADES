@@ -48,14 +48,10 @@ This prints the resolved paths and reports `No steps selected.` An input path al
 
 Relative CSV paths resolve from the directory where you launch HADES. For example, `-dir example` resolves to `OPTIMISED_STRUCTURES/example/`, while `-dir .` selects `OPTIMISED_STRUCTURES/` itself. Use the same working directory and structure directory when returning to previously calculated geometries.
 
-## Known issue
-
-In the current version, `-gprop` (`--generic-properties`) stops at import with a `SyntaxError` because the `def main()` declaration in [generic_properties.py](src/hades/generic_properties.py) is missing its trailing colon.
-
 ## Development plans
 
 - Add calculator and MACE model-size selection for geometry optimisation, frequencies and enthalpies of formation.
-- Extend the enthalpy-of-formation workflow beyond isodesmic reactions and expose reaction-class selection through the CLI.
+- Extend the enthalpy of formation workflow beyond isodesmic reactions and expose reaction-class selection through the CLI.
 
 ## Credits
 
