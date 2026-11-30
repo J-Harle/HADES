@@ -37,6 +37,17 @@ hades -i molecules.csv -c 1
 
 This prints the resolved paths and reports `No steps selected.` An input path alone does not read or validate the molecules. Use `hades --help` to see the available calculation stages.
 
+## Calculate molecular descriptors
+
+To calculate RDKit descriptors for the ethanol and acetone example above, run:
+
+```bash
+cp molecules.csv descriptors.csv
+hades -i descriptors.csv -gprop
+```
+
+The generic properties stage (`--generic-properties`) writes the results back to `descriptors.csv`. Open that file to see each molecule’s exact molecular weight (`mol_wt`), rotatable bond count (`rotatable_bond_count`) and Kier flexibility index (`phi`). Running the same command again updates the descriptor columns in place.
+
 ## Files and CPU settings
 
 | Option | Behaviour |
@@ -47,10 +58,6 @@ This prints the resolved paths and reports `No steps selected.` An input path al
 | `-c`, `--cpus` | Set the CPU count for parallel stages that accept it. The default, `-1`, requests all available cores. |
 
 Relative CSV paths resolve from the directory where you launch HADES. For example, `-dir example` resolves to `OPTIMISED_STRUCTURES/example/`, while `-dir .` selects `OPTIMISED_STRUCTURES/` itself. Use the same working directory and structure directory when returning to previously calculated geometries.
-
-## Known issue
-
-In the current version, `-gprop` (`--generic-properties`) stops at import with a `SyntaxError` because the `def main()` declaration in [generic_properties.py](src/hades/generic_properties.py) is missing its trailing colon.
 
 ## Development plans
 
