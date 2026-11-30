@@ -294,7 +294,7 @@ def calc_genprop(df):
     return feat_df
 
 
-def main()
+def main():
     """Run the generic molecular descriptor workflow.
 
     The workflow reads the input CSV, checks for a `SMILES` column, calculates
