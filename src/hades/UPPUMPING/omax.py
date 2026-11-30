@@ -115,19 +115,16 @@ def process_csv_streaming(csv_path):
 # =========================================================
 
 if __name__ == "__main__":
-
     args = parse_args()
 
-    input_stem = os.path.splitext(os.path.basename(args.input))[0]
+    # Preserve the directory supplied by the workflow.
+    input_path = os.path.abspath(args.input)
+    input_stem, _ = os.path.splitext(input_path)
 
     if input_stem.endswith("_raw"):
-        raw_csv_name = f"{input_stem}.csv"
+        raw_csv_path = input_path
     else:
-        raw_csv_name = f"{input_stem}_raw.csv"
-
-    raw_csv_path = os.path.join(script_dir, raw_csv_name)
-
-    # print(f"\nProcessing: {raw_csv_path}")
+        raw_csv_path = f"{input_stem}_raw.csv"
 
     process_csv_streaming(raw_csv_path)
 

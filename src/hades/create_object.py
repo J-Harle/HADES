@@ -15,6 +15,7 @@ import sys
 import warnings
 import contextlib
 import urllib.request
+import multiprocessing as mp
 import pandas as pd
 import argparse
 
@@ -51,6 +52,31 @@ def parse_args():
         type=str,
         default="OPTIMISED_STRUCTURES/HADES",
         help="Directory where optimised structures should be written. Default: OPTIMISED_STRUCTURES/HADES"
+    )
+
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help=(
+            "MACE device. 'auto' uses CUDA when available. CUDA calculations "
+            "are restricted to one worker to prevent multiple processes from "
+            "loading separate MACE models onto the same GPU. Default: auto"
+        ),
+    )
+
+    parser.add_argument(
+        "--fmax",
+        type=float,
+        default=0.001,
+        help="Geometry-optimisation force threshold in eV/Angstrom. Default: 0.001",
+    )
+
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=1000,
+        help="Maximum BFGS steps per molecule. Default: 1000",
     )
 
     return parser.parse_args()
@@ -348,7 +374,7 @@ def create_ase_objs(
     return atoms_list
 
 # MACE
-def get_mace_calculator():
+def get_mace_calculator(device):
     """Create a MACE calculator, downloading the model if needed.
 
     The MACE-OFF23 small model is stored in a local `CALCULATORS` directory
@@ -379,8 +405,6 @@ def get_mace_calculator():
         urllib.request.urlretrieve(url, model_file)
 
     with suppress_output():
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(device)
         calc = MACECalculator(
             model_paths=[model_file],
             dispersion=False,
@@ -393,37 +417,68 @@ def get_mace_calculator():
 def optimise_and_write_single(args):
     """Optimise one molecule and write its output files.
 
-    This function is designed to run inside a worker process. It assigns a MACE
-    calculator, performs a geometry optimisation, calculates a single-point
-    energy, attempts vibrational thermochemistry, writes the Hessian, writes the
-    optimised XYZ structure, and writes a thermochemistry summary.
+    Accepts either:
 
-    Parameters
-    ----------
-    args : tuple
-        Tuple containing `(atoms, smiles, mol_id, base_dir)`.
+        (atoms, smiles, mol_id, base_dir)
 
-    Returns
-    -------
-    tuple[str, str]
-        Molecule ID and path to the written XYZ file.
+    or:
+
+        (atoms, smiles, mol_id, base_dir, device, fmax, max_steps)
     """
-    atoms, smiles, mol_id, base_dir = args
+    if len(args) == 4:
+        # Called from hades.properties.ensure_mace_calculation().
+        atoms, smiles, mol_id, base_dir = args
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        fmax = 0.001
+        max_steps = 1000
+
+    elif len(args) == 7:
+        # Called from optimise_and_write_parallel().
+        (
+            atoms,
+            smiles,
+            mol_id,
+            base_dir,
+            device,
+            fmax,
+            max_steps,
+        ) = args
+
+    else:
+        raise ValueError(
+            "optimise_and_write_single expects a tuple containing "
+            f"4 or 7 values, but received {len(args)}."
+        )
 
     optimised_dir = os.path.abspath(base_dir)
     os.makedirs(optimised_dir, exist_ok=True)
 
     with suppress_output():
-        calc = get_mace_calculator()
+        calc = get_mace_calculator(device)
         atoms.calc = calc
 
     mol_dir = os.path.join(optimised_dir, str(mol_id))
     os.makedirs(mol_dir, exist_ok=True)
 
-    # OPTIMISATION 
-    dyn = BFGS(atoms, logfile=os.path.join(mol_dir, f"{mol_id}.log"))
-    dyn.run(fmax=0.001)
+    dyn = BFGS(
+        atoms,
+        logfile=os.path.join(mol_dir, f"{mol_id}.log"),
+    )
 
+    converged = dyn.run(
+        fmax=fmax,
+        steps=max_steps,
+    )
+
+    if not converged:
+        raise RuntimeError(
+            f"{mol_id} did not converge to fmax={fmax} within "
+            f"{max_steps} BFGS steps. See {mol_id}.log."
+        )
+
+    print(f"[OPTIMISATION COMPLETE] {mol_id}", flush=True)
+
+    # Keep the remainder of the function unchanged.
     # SPE
     spe = atoms.get_potential_energy()
 
@@ -431,8 +486,15 @@ def optimise_and_write_single(args):
     thermo_success = True
     try:
         vib_dir = os.path.join(mol_dir, "vib")
+        os.makedirs(vib_dir, exist_ok=True)
         vib = Vibrations(atoms, name=os.path.join(vib_dir, "vib"))
+        print(
+            f"[VIBRATIONS START] {mol_id}: "
+            f"up to {6 * len(atoms)} displaced-force calculations",
+            flush=True,
+        )
         vib.run()
+        print(f"[VIBRATIONS COMPLETE] {mol_id}", flush=True)
 
         # HESSIAN
         hessian = vib.get_vibrations().get_hessian()
@@ -447,8 +509,6 @@ def optimise_and_write_single(args):
 
             for row in hessian:
                 f.write(" ".join(f"{x:20.10e}" for x in row) + "\n")
-
-        print(hessian.shape)
 
         energies = vib.get_energies()
         vib_energies = [e for e in energies if e > 0]
@@ -470,7 +530,7 @@ def optimise_and_write_single(args):
         G = thermo.get_gibbs_energy(T, P)
 
     except Exception as e:
-        print(f"[THERMO FAILED] {mol_id}: {e}")
+        print(f"[THERMO FAILED] {mol_id}: {e}", flush=True)
         thermo_success = False
 
     # WRITE XYZ 
@@ -498,6 +558,7 @@ def optimise_and_write_single(args):
         vib.clean()
 
     del atoms.calc
+    print(f"[COMPLETE] {mol_id}", flush=True)
     return mol_id, xyz_path
 
 # PARALLEL DRIVER
@@ -506,7 +567,10 @@ def optimise_and_write_parallel(
     smiles_list,
     id_list,
     base_dir,
-    ncores=None
+    ncores=None,
+    device="cpu",
+    fmax=0.001,
+    max_steps=1000,
 ):
     """Optimise and write multiple molecules in parallel.
 
@@ -532,14 +596,20 @@ def optimise_and_write_parallel(
             List of molecule IDs and written XYZ file paths.
         """
     tasks = [
-        (atoms, smiles, mol_id, base_dir)
+        (atoms, smiles, mol_id, base_dir, device, fmax, max_steps)
         for atoms, smiles, mol_id in zip(atoms_list, smiles_list, id_list)
         if atoms is not None
     ]
 
     results = []
 
-    with ProcessPoolExecutor(max_workers=ncores) as executor:
+    # ``spawn`` avoids inheriting an already-initialised Torch/OpenMP state.
+    # Forking that state is a common cause of a pool hanging on its last task.
+    spawn_context = mp.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=ncores,
+        mp_context=spawn_context,
+    ) as executor:
         futures = {executor.submit(optimise_and_write_single, t): t[2] for t in tasks}
 
         with tqdm(total=len(tasks)) as pbar:
@@ -559,6 +629,29 @@ def main():
     csv_path = args.input
     ncores = resolve_ncores(args.cpus)
 
+    if args.max_steps < 1:
+        raise ValueError("--max-steps must be a positive integer.")
+    if args.fmax <= 0:
+        raise ValueError("--fmax must be positive.")
+
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    elif args.device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("--device cuda was requested, but CUDA is unavailable.")
+        device = "cuda"
+    else:
+        device = "cpu"
+
+    # A process owns its own model. Multiple CUDA workers therefore duplicate
+    # the complete model on one GPU and can deadlock or exhaust GPU memory.
+    if device == "cuda" and ncores != 1:
+        print(
+            f"[WARNING] CUDA selected: reducing workers from {ncores} to 1. "
+            "Use --device cpu to run several independent workers."
+        )
+        ncores = 1
+
     outdir = os.path.abspath(
         os.path.join(args.outdir)
     )
@@ -567,6 +660,8 @@ def main():
     print(f"Optimised structure directory: {outdir}")
     print(f"CPUs requested: {args.cpus}")
     print(f"CPUs used: {ncores}")
+    print(f"MACE device: {device}")
+    print(f"BFGS limit: {args.max_steps} steps at fmax={args.fmax} eV/Angstrom")
 
     df = read_csv(csv_path)
 
@@ -578,7 +673,10 @@ def main():
         df["SMILES"].tolist(),
         df["CID"].tolist(),
         base_dir=outdir,
-        ncores=ncores
+        ncores=ncores,
+        device=device,
+        fmax=args.fmax,
+        max_steps=args.max_steps,
     )
 
     print("All jobs complete.")

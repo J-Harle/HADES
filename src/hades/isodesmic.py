@@ -26,6 +26,9 @@ import pandas as pd
 import os
 import argparse
 import numpy as np
+import multiprocessing as mp
+import sys
+
 
 def parse_args():
     """Parse command-line arguments.
@@ -64,7 +67,19 @@ def parse_args():
         help="Number of rows/targets to process. Default: process all rows."
     )
 
-    return parser.parse_args()
+    parser.add_argument(
+        "--c", "-c", "--cores",
+        type=int,
+        default=1,
+        help="Number of worker processes. Default: 1",
+    )
+
+    args = parser.parse_args()
+    if args.c < 1:
+        parser.error("--c must be at least 1")
+    if args.nrows is not None and args.nrows < 1:
+        parser.error("--nrows must be at least 1")
+    return args
 
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -776,6 +791,45 @@ def update_csv_with_results(csv_path, results):
 
     df.to_csv(csv_path, index=False)
 
+# Read-only calculation data, initialised once per worker.
+_WORKER_DATA = None
+
+
+def initialise_worker(combo_vecs, combo_names, combo_lookup, json_data, max_p):
+    global _WORKER_DATA
+    _WORKER_DATA = (combo_vecs, combo_names, combo_lookup, json_data, max_p)
+
+
+def process_target(task):
+    """Calculate one target and return a small result to the main process."""
+    target, target_vec = task
+    combo_vecs, combo_names, combo_lookup, json_data, max_p = _WORKER_DATA
+    solutions = find_isodesmics(
+        combo_vecs=combo_vecs,
+        combo_names=combo_names,
+        target_vec=target_vec,
+        target_smiles=target["SMILES"],
+        combo_lookup=combo_lookup,
+        max_product_r=max_p,
+    )
+    result = {"Hf_kJmol": None, "Hf_spread_kJmol": None}
+    if not solutions:
+        return target["CID"], result, "No reactions found"
+
+    calculate_hr(solutions, target["MACE_energy_Ha"], json_data, target["SMILES"])
+    calculate_hf(solutions, json_data, target["SMILES"])
+    mean_hf, spread, filtered = filter_and_average(solutions)
+    if not filtered:
+        return target["CID"], result, "No good reactions after filtering"
+
+    result["Hf_kJmol"] = mean_hf * HARTREE_TO_KJMOL
+    result["Hf_spread_kJmol"] = spread * HARTREE_TO_KJMOL
+    return target["CID"], result, (
+        f"Valid reactions: {len(filtered)}; "
+        f"Mean Hf: {result['Hf_kJmol']:.2f} kJ/mol"
+    )
+
+
 # MAIN
 def main():
 
@@ -813,8 +867,12 @@ def main():
     targets = read_target_mol(
         csv_path,
         optimised_dir,
-        nrows=None,
+        nrows=args.nrows,
     )
+
+    if not targets:
+        print("No valid targets to process.")
+        return
 
     # Build feature space
     feature_list, feature_index = build_feature_index(
@@ -849,80 +907,50 @@ def main():
     }
 
     results = {}
+    workers = min(args.c, len(targets))
+    print(f"[PARALLEL] Processing {len(targets):,} targets with {workers} worker(s).")
+    print(f"[PARALLEL] Approximately {len(targets) / workers:,.1f} targets per worker;")
+    print("[PARALLEL] each available worker takes the next molecule.")
 
-    # Main loop
-    for idx, (target, target_vec) in enumerate(
-        zip(targets, target_vecs),
-        start=1,
-    ):
+    worker_args = (combo_vecs, combo_names, combo_lookup, json_data, max_p)
+    tasks = zip(targets, target_vecs)
 
-        cid = target["CID"]
-        print(f"\n=== CID {cid} ({idx}/{len(targets)}) ===")
+    def collect(completed):
+        # Main loop: only the parent process updates the CSV.
+        for idx, (cid, result, message) in enumerate(
+            tqdm(completed, total=len(targets), desc="Targets"), start=1
+        ):
+            results[cid] = result
+            tqdm.write(f"[COMPLETE {idx}/{len(targets)}] CID {cid}: {message}")
 
-        solutions = find_isodesmics(
-            combo_vecs=combo_vecs,
-            combo_names=combo_names,
-            target_vec=target_vec,
-            target_smiles=target["SMILES"],
-            combo_lookup=combo_lookup,
-            max_product_r=max_p,
-        )
+            # Periodic save to free up RAM
+            if idx % save_every == 0:
+                print(f"\n[CHECKPOINT] Writing results at step {idx}...", flush=True)
+                update_csv_with_results(csv_path, results)
+                results.clear()
+                print("[CHECKPOINT] CSV updated.", flush=True)
 
-        if not solutions:
-            print("No reactions found")
-            results[cid] = {
-                "Hf_kJmol": None,
-                "Hf_spread_kJmol": None,
-            }
-
-        else:
-            calculate_hr(
-                solutions,
-                target["MACE_energy_Ha"],
-                json_data,
-                target["SMILES"],
-            )
-
-            calculate_hf(
-                solutions,
-                json_data,
-                target["SMILES"],
-            )
-
-            mean_hf, spread, filtered = filter_and_average(
-                solutions,
-            )
-
-            if not filtered:
-                print("No good reactions after filtering")
-
-                results[cid] = {
-                    "Hf_kJmol": None,
-                    "Hf_spread_kJmol": None,
-                }
-
-            else:
-                print(f"Valid reactions: {len(filtered)}")
-                print(
-                    f"Mean Hf: {mean_hf * HARTREE_TO_KJMOL:.2f} kJ/mol"
-                )
-
-                results[cid] = {
-                    "Hf_kJmol": mean_hf * HARTREE_TO_KJMOL,
-                    "Hf_spread_kJmol": spread * HARTREE_TO_KJMOL,
-                }
-
-        # Periodic save to free up RAM
-        if idx % save_every == 0:
-            print(f"\n[CHECKPOINT] Writing results at step {idx}...")
-            update_csv_with_results(csv_path, results)
-            print("[CHECKPOINT] CSV updated.")
+    if workers == 1:
+        initialise_worker(*worker_args)
+        collect(map(process_target, tasks))
+    else:
+        # Linux inherits the read-only cache with copy-on-write. Other platforms
+        # use spawn, which copies the cache once to each worker.
+        method = "fork" if sys.platform.startswith("linux") else "spawn"
+        context = mp.get_context(method)
+        print(f"[PARALLEL] Start method: {method}", flush=True)
+        with context.Pool(
+            processes=workers,
+            initializer=initialise_worker,
+            initargs=worker_args,
+        ) as pool:
+            collect(pool.imap_unordered(process_target, tasks, chunksize=1))
 
     # Final save
     update_csv_with_results(csv_path, results)
 
     print("\nDone.")
-    print(f"Processed targets: {len(results)}")
+    print(f"Processed targets: {len(targets)}")
     print(f"Updated CSV: {csv_path}")
 
 if __name__ == "__main__":

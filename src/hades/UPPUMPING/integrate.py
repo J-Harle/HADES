@@ -154,7 +154,7 @@ def compute_integral(row):
         # INTEGRALS
         # =============================================
 
-        raw_integral = float(np.trapezoid(second_proj[mask], freq_axis[mask]))
+        raw_integral = float(np.trapz(second_proj[mask], freq_axis[mask]))
 
         integral_over_freq_count = (
             raw_integral / integral_freq_count

@@ -1,5 +1,6 @@
 import argparse
 import subprocess
+import uuid
 import sys
 import os
 
@@ -58,9 +59,11 @@ def main():
 
     input_stem = os.path.splitext(os.path.basename(input_csv))[0]
 
+    # Keep intermediates beside this calculation's input CSV.
+    # A unique filename also isolates repeated simultaneous invocations.
     raw_csv = os.path.join(
-        unknowns_dir,
-        f"{input_stem}_raw.csv"
+        os.path.dirname(input_csv),
+        f"{input_stem}_{uuid.uuid4().hex}_raw.csv"
     )
 
     # print("\nUPPUMPING settings")

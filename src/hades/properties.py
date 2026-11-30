@@ -2,15 +2,19 @@
 High-level HADES property API.
 
 This module provides calculate_properties(), which accepts one SMILES
-string and returns oxygen balance, enthalpy of formation, density and
-Kamlet-Jacobs detonation properties.
+string and returns oxygen balance, enthalpy of formation, density,
+Kamlet-Jacobs detonation properties and the UPPUMPING impact-sensitivity
+metric.
 """
 
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
+import csv
 import json
 import math
+import subprocess
+import sys
 
 import numpy as np
 from rdkit import Chem
@@ -67,7 +71,7 @@ DENSITY_MODEL_PATH = (
 
 # Change this if the calculation method changes and old cached
 # results should no longer be reused.
-CACHE_VERSION = 1
+CACHE_VERSION = 3
 
 
 # ============================================================
@@ -333,6 +337,169 @@ def ensure_mace_calculation(
 
 
 # ============================================================
+# IMPACT-SENSITIVITY METRIC
+# ============================================================
+
+def read_impact_metric(csv_path, molecule_id):
+    """Read one finite UPPUMPING metric from a result CSV, if available."""
+    csv_path = Path(csv_path)
+
+    if not csv_path.is_file():
+        return None
+
+    try:
+        with csv_path.open("r", newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    except (OSError, csv.Error, UnicodeError):
+        return None
+
+    # Prefer the requested molecule when an identifier column is present.
+    matching_rows = [
+        row
+        for row in rows
+        if row.get("molecule") == molecule_id
+        or row.get("CID") == molecule_id
+        or row.get("FILENAME") == molecule_id
+    ]
+
+    if not matching_rows and len(rows) == 1:
+        matching_rows = rows
+
+    for row in matching_rows:
+        metric_text = row.get("metric")
+
+        if metric_text in (None, "", "nan", "NaN"):
+            continue
+
+        try:
+            metric = float(metric_text)
+        except (TypeError, ValueError):
+            continue
+
+        if math.isfinite(metric):
+            return metric
+
+    return None
+
+
+def run_hades_module(module_name, arguments):
+    """Run one installed HADES module and raise a contextual error on failure."""
+    command = [
+        sys.executable,
+        "-m",
+        module_name,
+        *map(str, arguments),
+    ]
+
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"{module_name} failed with exit code {exc.returncode}"
+        ) from exc
+
+
+def calculate_impact_sensitivity_metric(
+    smiles,
+    molecule_id,
+    work_directory,
+    force=False,
+):
+    """
+    Run the single-molecule vibration and UPPUMPING workflows.
+
+    The one-row input CSV is deliberately kept inside the molecule directory.
+    After UPPUMPING completes, the same file contains the cleaned result and
+    its ``metric`` column, allowing it to be reused on later calls.
+    """
+    work_directory = Path(work_directory)
+    molecule_directory = work_directory / molecule_id
+    molecule_directory.mkdir(parents=True, exist_ok=True)
+
+    xyz_path = molecule_directory / f"{molecule_id}.xyz"
+    eigenvectors_path = (
+        molecule_directory
+        / f"{molecule_id}_eigenvectors.txt"
+    )
+    impact_csv_path = (
+        molecule_directory
+        / f"{molecule_id}_impact.csv"
+    )
+
+    if not xyz_path.is_file():
+        raise FileNotFoundError(
+            "Impact-sensitivity calculation requires an optimised XYZ file: "
+            f"{xyz_path}"
+        )
+
+    if not force:
+        cached_metric = read_impact_metric(
+            impact_csv_path,
+            molecule_id,
+        )
+
+        if cached_metric is not None:
+            return cached_metric
+
+    # vibration.py accepts the CSV for CLI compatibility, while -dir is
+    # restricted to this molecule so it does not recalculate every structure
+    # already present in the shared HADES work directory.
+    if force or not eigenvectors_path.is_file():
+        run_hades_module(
+            "hades.vibration",
+            [
+                "-i", impact_csv_path,
+                "-dir", molecule_directory,
+                "-c", "1",
+            ],
+        )
+
+    if not eigenvectors_path.is_file():
+        raise RuntimeError(
+            "The vibration calculation did not create the expected "
+            f"eigenvector file: {eigenvectors_path}"
+        )
+
+    # UPPUMPING expects a CSV containing CID and SMILES, and a base directory
+    # containing the <CID> molecule subdirectory.
+    with impact_csv_path.open(
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["CID", "SMILES"],
+        )
+        writer.writeheader()
+        writer.writerow({
+            "CID": molecule_id,
+            "SMILES": smiles,
+        })
+
+    run_hades_module(
+        "hades.uppumping",
+        [
+            "-i", impact_csv_path,
+            "-dir", work_directory,
+        ],
+    )
+
+    metric = read_impact_metric(
+        impact_csv_path,
+        molecule_id,
+    )
+
+    if metric is None:
+        raise RuntimeError(
+            "UPPUMPING completed but did not return a finite metric for "
+            f"{smiles}. Output: {impact_csv_path}"
+        )
+
+    return metric
+
+
+# ============================================================
 # ENTHALPY OF FORMATION
 # ============================================================
 
@@ -408,6 +575,26 @@ def calculate_isodesmic_eof(
         "n_isodesmic_reactions": len(filtered),
     }
 
+
+def calculate_impact_metric_or_none(*args, **kwargs):
+    """Preserve other properties when UPPUMPING returns no finite metric."""
+    try:
+        return calculate_impact_sensitivity_metric(*args, **kwargs)
+
+    except RuntimeError as error:
+        # Handle this specific calculation failure.
+        # Other RuntimeErrors still propagate for diagnosis.
+        if (
+            "UPPUMPING completed but did not return a finite metric"
+            not in str(error)
+        ):
+            raise
+
+        print(
+            f"[IMPACT METRIC UNAVAILABLE] {error}",
+            flush=True,
+        )
+        return None
 
 # ============================================================
 # PUBLIC API
@@ -552,6 +739,16 @@ def calculate_properties(
     detonation_data = det_v(detonation_data)
     detonation_data = det_p(detonation_data)
 
+    # --------------------------------------------------------
+    # UPPUMPING impact-sensitivity metric
+    # --------------------------------------------------------
+    impact_sensitivity_metric = calculate_impact_metric_or_none(
+        smiles=canonical_smiles,
+        molecule_id=molecule_id,
+        work_directory=work_directory,
+        force=force,
+    )
+
     result = {
         "cache_version": CACHE_VERSION,
         "molecule_id": molecule_id,
@@ -586,6 +783,9 @@ def calculate_properties(
         ),
         "detonation_pressure_gpa": finite_or_none(
             detonation_data.get("p")
+        ),
+        "impact_sensitivity_metric": finite_or_none(
+            impact_sensitivity_metric
         ),
         "max_reactants": int(max_reactants),
         "max_products": int(max_products),

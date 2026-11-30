@@ -196,7 +196,8 @@ def main():
                 "The structure directory must stay inside OPTIMISED_STRUCTURES."
             )
 
-        clean_outdir = os.path.join(*parts) if parts else "HADES"
+        # clean_outdir = os.path.join(*parts) if parts else "HADES"
+        clean_outdir = os.path.join(*parts) if parts else "."
 
         return os.path.abspath(
             os.path.join(project_dir, "OPTIMISED_STRUCTURES", clean_outdir)

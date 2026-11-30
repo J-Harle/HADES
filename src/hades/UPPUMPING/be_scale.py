@@ -130,7 +130,7 @@ def gaussian_broadening(histogram, bwidth, gwidth):
 
 
 def normalise_dos(dos, atom_count, bwidth, name):
-    area = np.trapezoid(dos, dx=bwidth)
+    area = np.trapz(dos, dx=bwidth)
 
     normalisation_factor = 1
 
