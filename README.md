@@ -51,7 +51,6 @@ Relative CSV paths resolve from the directory where you launch HADES. For exampl
 ## Development plans
 
 - Add calculator and MACE model-size selection for geometry optimisation, frequencies and enthalpies of formation.
-- Extend the enthalpy of formation workflow beyond isodesmic reactions and expose reaction-class selection through the CLI.
 
 ## Credits
 
