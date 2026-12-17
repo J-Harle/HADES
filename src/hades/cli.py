@@ -109,6 +109,13 @@ def parse_args():
         )
     )
 
+    parser.add_argument(
+        "--reaction-type", type=str.lower, default="isodesmic",
+        choices=("isogyric", "isodesmic", "homodesmotic",
+                 "hypohomodesmotic", "hyperhomodesmotic"),
+        help="Reaction balancing criterion for -eof (default: isodesmic).",
+    )
+
     return parser.parse_args()
 
 
@@ -311,6 +318,8 @@ def main():
             active_input,
             "-dir",
             args.outdir,
+            "--reaction-type", args.reaction_type,
+            "-c", str(args.cpus if args.cpus != -1 else 1),
         ]
 
         if args.generate is not None:
