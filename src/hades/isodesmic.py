@@ -1,5 +1,5 @@
 """
-Calculate enthalpies of formation using isodesmic reactions.
+Calculate enthalpies of formation using balanced reference reactions.
 
 This script estimates target-molecule gas-phase enthalpies of formation using
 MACE thermochemical energies and a reference set of molecules with known
@@ -10,8 +10,8 @@ The workflow is:
 1. Read a target CSV containing CID and SMILES columns.
 2. Read MACE thermochemistry files for the target molecules.
 3. Read an isodesmic reference CSV.
-4. Represent molecules using atom-count and bond-count feature vectors.
-5. Search for atom- and bond-balanced isodesmic reactions.
+4. Build structural feature vectors for the selected reaction type.
+5. Search for reactions balancing those features.
 6. Filter reactions by reaction energy.
 7. Calculate weighted-average enthalpies of formation.
 8. Write the results back to the input CSV.
@@ -40,7 +40,7 @@ def parse_args():
         structure directory name, and optional row limit.
     """
     parser = argparse.ArgumentParser(
-        description="Calculate enthalpy of formation using isodesmic reactions"
+        description="Calculate enthalpy of formation using balanced reference reactions"
     )
 
     parser.add_argument(
@@ -72,6 +72,13 @@ def parse_args():
         type=int,
         default=1,
         help="Number of worker processes. Default: 1",
+    )
+
+    parser.add_argument(
+        "--reaction-type", type=str.lower, default="isodesmic",
+        choices=("isogyric", "isodesmic", "homodesmotic",
+                 "hypohomodesmotic", "hyperhomodesmotic"),
+        help="Reaction balancing criterion for -eof (default: isodesmic).",
     )
 
     args = parser.parse_args()
@@ -180,7 +187,222 @@ def read_mace_energy_from_thermo(optimised_dir, cid):
 
 
 # READ REFERENCE CSV
-def read_reference_csv(csv_path):
+def get_structural_counts(mol, reaction_type="isodesmic"):
+    """
+    Build structural/electronic feature counts for reaction balancing.
+
+    reaction_type = "isogyric"
+        Conserves:
+            - atom counts
+            - number of electron pairs
+            - number of unpaired electrons
+
+        Does NOT conserve bond types.
+
+    reaction_type = "isodesmic"
+        Conserves:
+            - atom counts
+            - formal bond types
+
+    reaction_type = "homodesmotic"
+        As isodesmic, plus carbon atom environments:
+            - hybridisation
+            - attached H count
+            - formal charge
+            - aromaticity
+
+    reaction_type = "hypohomodesmotic"
+        As homodesmotic, but atom-environment conservation is
+        applied to C, N and O.
+
+    reaction_type = "hyperhomodesmotic"
+        As hypohomodesmotic, plus conservation of
+        environment-specific bond types.
+    """
+
+    allowed_types = {
+        "isogyric",
+        "isodesmic",
+        "homodesmotic",
+        "hypohomodesmotic",
+        "hyperhomodesmotic",
+    }
+
+    if reaction_type not in allowed_types:
+        raise ValueError(
+            f"Unknown REACTION_TYPE '{reaction_type}'. "
+            f"Choose from: {sorted(allowed_types)}"
+        )
+
+    # Work with explicit hydrogens
+    mol = Chem.AddHs(Chem.Mol(mol))
+
+    counts = Counter()
+
+    # =====================================================
+    # 1. ATOM COUNTS
+    # =====================================================
+    for atom in mol.GetAtoms():
+        counts[f"ATOM {atom.GetSymbol()}"] += 1
+
+    # =====================================================
+    # 2. ISOGYRIC ELECTRON COUNTS
+    # =====================================================
+    if reaction_type == "isogyric":
+
+        # Total number of electrons in the molecule
+        total_electrons = sum(
+            atom.GetAtomicNum()
+            for atom in mol.GetAtoms()
+        )
+
+        # Correct for molecular formal charge:
+        #
+        # positive charge = electron removed
+        # negative charge = electron added
+        total_formal_charge = sum(
+            atom.GetFormalCharge()
+            for atom in mol.GetAtoms()
+        )
+
+        total_electrons -= total_formal_charge
+
+        # Number of explicitly unpaired/radical electrons
+        unpaired_electrons = sum(
+            atom.GetNumRadicalElectrons()
+            for atom in mol.GetAtoms()
+        )
+
+        paired_electrons = total_electrons - unpaired_electrons
+
+        if paired_electrons % 2 != 0:
+            raise ValueError(
+                "Inconsistent electron count: paired-electron "
+                f"count is odd ({paired_electrons})."
+            )
+
+        electron_pairs = paired_electrons // 2
+
+        counts["ELECTRON_PAIRS"] = electron_pairs
+        counts["UNPAIRED_ELECTRONS"] = unpaired_electrons
+
+        # IMPORTANT:
+        # Stop here. Isogyric reactions do NOT conserve
+        # individual bond types.
+        return counts
+
+    # =====================================================
+    # 3. BASIC BOND COUNTS
+    # =====================================================
+    for bond in mol.GetBonds():
+
+        a1 = bond.GetBeginAtom().GetSymbol()
+        a2 = bond.GetEndAtom().GetSymbol()
+
+        a, b = sorted([a1, a2])
+
+        counts[
+            f"BOND {a}-{b} {bond.GetBondType()}"
+        ] += 1
+
+    # Isodesmic stops here
+    if reaction_type == "isodesmic":
+        return counts
+
+    # =====================================================
+    # 4. ELEMENTS WHOSE LOCAL ENVIRONMENT IS CONSERVED
+    # =====================================================
+    if reaction_type == "homodesmotic":
+        environment_elements = {"C"}
+    else:
+        # hypohomodesmotic and hyperhomodesmotic
+        environment_elements = {"C", "N", "O"}
+
+    # =====================================================
+    # HELPER: ATOM ENVIRONMENT
+    # =====================================================
+    def atom_environment(atom):
+
+        symbol = atom.GetSymbol()
+        hybridisation = str(atom.GetHybridization())
+        formal_charge = atom.GetFormalCharge()
+        aromatic = int(atom.GetIsAromatic())
+
+        n_hydrogens = sum(
+            1
+            for neighbour in atom.GetNeighbors()
+            if neighbour.GetAtomicNum() == 1
+        )
+
+        return (
+            f"{symbol}"
+            f"[HYB={hybridisation};"
+            f"H={n_hydrogens};"
+            f"Q={formal_charge:+d};"
+            f"AROM={aromatic}]"
+        )
+
+    # =====================================================
+    # 5. HOMODESMOTIC ATOM ENVIRONMENTS
+    # =====================================================
+    for atom in mol.GetAtoms():
+
+        symbol = atom.GetSymbol()
+
+        if symbol not in environment_elements:
+            continue
+
+        counts[
+            f"ENV {atom_environment(atom)}"
+        ] += 1
+
+    if reaction_type in {
+        "homodesmotic",
+        "hypohomodesmotic",
+    }:
+        return counts
+
+    # =====================================================
+    # 6. HYPERHOMODESMOTIC BOND ENVIRONMENTS
+    # =====================================================
+    for bond in mol.GetBonds():
+
+        atom1 = bond.GetBeginAtom()
+        atom2 = bond.GetEndAtom()
+
+        # Only heavy-heavy bonds
+        if atom1.GetAtomicNum() == 1:
+            continue
+
+        if atom2.GetAtomicNum() == 1:
+            continue
+
+        # Only apply to C/N/O
+        if atom1.GetSymbol() not in environment_elements:
+            continue
+
+        if atom2.GetSymbol() not in environment_elements:
+            continue
+
+        env1 = atom_environment(atom1)
+        env2 = atom_environment(atom2)
+
+        # Orientation independent
+        env1, env2 = sorted([env1, env2])
+
+        bond_type = str(bond.GetBondType())
+
+        counts[
+            f"HYPER_BOND "
+            f"{env1} "
+            f"--{bond_type}-- "
+            f"{env2}"
+        ] += 1
+
+    return counts
+
+
+def read_reference_csv(csv_path, reaction_type="isodesmic"):
     """Read and process the isodesmic reference molecule CSV.
 
     Each valid reference molecule is converted into a canonical SMILES string and
@@ -215,18 +437,7 @@ def read_reference_csv(csv_path):
             continue
 
         canonical_smi = Chem.MolToSmiles(mol, canonical=True)
-        mol = Chem.AddHs(mol)
-
-        counts = Counter()
-
-        for atom in mol.GetAtoms():
-            counts[atom.GetSymbol()] += 1
-
-        for bond in mol.GetBonds():
-            a1 = bond.GetBeginAtom().GetSymbol()
-            a2 = bond.GetEndAtom().GetSymbol()
-            a, b = sorted([a1, a2])
-            counts[f"{a}-{b} {bond.GetBondType()}"] += 1
+        counts = get_structural_counts(mol, reaction_type)
 
         exp = row.get("exp e /kJ mol")
         mace = row.get("mace e /eV")
@@ -246,7 +457,7 @@ def read_reference_csv(csv_path):
 
 
 # TARGETS
-def read_target_mol(csv_path, optimised_dir, nrows=None):
+def read_target_mol(csv_path, optimised_dir, nrows=None, reaction_type="isodesmic"):
     """Read target molecules and their MACE thermochemical energies.
 
     Parameters
@@ -264,7 +475,7 @@ def read_target_mol(csv_path, optimised_dir, nrows=None):
         List of target molecule dictionaries containing CID, SMILES, atom/bond
         feature dictionary, and MACE energy in Hartree.
     """
-    df = pd.read_csv(csv_path, nrows=nrows)
+    df = pd.read_csv(csv_path, nrows=nrows, dtype=str, keep_default_na=False)
     target_id_col = find_target_id_column(df)
     smiles_col = find_smiles_column(df)
 
@@ -282,7 +493,7 @@ def read_target_mol(csv_path, optimised_dir, nrows=None):
             print("[SKIPPED] Missing target identifier")
             continue
 
-        if pd.isna(smiles):
+        if pd.isna(smiles) or not smiles.strip():
             print(f"[SKIPPED] {target_id_col} {cid} — missing SMILES")
             continue
 
@@ -291,15 +502,7 @@ def read_target_mol(csv_path, optimised_dir, nrows=None):
             print(f"[SKIPPED] {target_id_col} {cid} — invalid SMILES")
             continue
 
-        mol = Chem.AddHs(mol)
-
-        counts = Counter(atom.GetSymbol() for atom in mol.GetAtoms())
-
-        for bond in mol.GetBonds():
-            a1 = bond.GetBeginAtom().GetSymbol()
-            a2 = bond.GetEndAtom().GetSymbol()
-            a, b = sorted([a1, a2])
-            counts[f"{a}-{b} {bond.GetBondType()}"] += 1
+        counts = get_structural_counts(mol, reaction_type)
 
         mace_energy = read_mace_energy_from_thermo(optimised_dir, cid)
 
@@ -503,7 +706,9 @@ def build_combo_cache(names, vectors, max_r=None):
         Array of summed combination vectors and matching lists of molecule
         names for each combination.
     """
-    combo_vecs = []
+    # Preallocate to avoid holding two copies of the dense feature matrix.
+    size = sum(comb(len(names) + r - 1, r) for r in range(1, max_r + 1))
+    combo_vecs = np.empty((size, vectors.shape[1]), dtype=np.int32)
     combo_names = []
 
     print("[CACHE] Building combinations...")
@@ -520,12 +725,12 @@ def build_combo_cache(names, vectors, max_r=None):
 
             vec_sum = np.sum(vectors[list(idxs)], axis=0)
 
-            combo_vecs.append(vec_sum)
+            combo_vecs[len(combo_names)] = vec_sum
             combo_names.append([names[i] for i in idxs])
 
     print(f"[CACHE] Built {len(combo_vecs)} combos")
 
-    return np.array(combo_vecs), combo_names
+    return combo_vecs, combo_names
 
 
 # LOOKUP
@@ -556,7 +761,7 @@ def build_reverse_lookup(json_data, feature_index):
 # VECTORISED ISODESMIC SEARCH
 def find_isodesmics(combo_vecs, combo_names, target_vec, target_smiles, 
                     combo_lookup=None, max_product_r = None):
-    """Find atom- and bond-balanced isodesmic reactions for a target molecule.
+    """Find reactions balancing the selected features for a target molecule.
 
         The search checks whether a reference-molecule reactant combination can be
         balanced by the target molecule plus an optional reference-molecule product
@@ -573,7 +778,7 @@ def find_isodesmics(combo_vecs, combo_names, target_vec, target_smiles,
         target_smiles : str
             Target molecule SMILES string. This is used as the product-side target
             identifier.
-        combo_lookup : dict[tuple[int, ...], int] or None, optional
+        combo_lookup : dict[bytes, int] or None, optional
             Lookup mapping combination vectors to indices in `combo_vecs`. If None,
             the lookup is built inside the function.
         max_product_r : int or None, optional
@@ -588,58 +793,58 @@ def find_isodesmics(combo_vecs, combo_names, target_vec, target_smiles,
     # Build lookup if not provided
     if combo_lookup is None:
         combo_lookup = {
-            tuple(vec.tolist()): i
+            vec.tobytes(): i
             for i, vec in enumerate(combo_vecs)
         }
 
-    # Compute leftover vectors
-    leftover = combo_vecs - target_vec
-    valid_mask = np.all(leftover >= 0, axis=1)
-
-    valid_idx = np.where(valid_mask)[0]
-    valid_leftover = leftover[valid_mask]
-
+    # Bound temporary memory per worker for wide environment vectors.
     solutions = []
+    for start in range(0, len(combo_vecs), 8192):
+        block = combo_vecs[start:start + 8192]
+        leftover = block - target_vec
+        valid_idx = np.flatnonzero(np.all(leftover >= 0, axis=1))
+        valid_leftover = leftover[valid_idx]
+        valid_idx += start
 
-    # Main loop
-    for i, vec in zip(valid_idx, valid_leftover):
+        # Main loop
+        for i, vec in zip(valid_idx, valid_leftover):
 
-        reactants = combo_names[i]
+            reactants = combo_names[i]
 
-        # ---- Case 1: perfect balance (no extra products)
-        if np.all(vec == 0):
+            # ---- Case 1: perfect balance (no extra products)
+            if np.all(vec == 0):
+                solutions.append({
+                    "reactants": reactants,
+                    "products": [target_smiles]
+                })
+                continue
+
+            # ---- Case 2: match leftover to product combinations
+            key = vec.tobytes()
+
+            if key not in combo_lookup:
+                continue
+
+            prod_idx = combo_lookup[key]
+            product_combo = combo_names[prod_idx]
+
+            # ---- Control explosion: limit product size
+            if len(product_combo) > max_product_r:
+                continue
+
+            products = [target_smiles] + product_combo
+
             solutions.append({
                 "reactants": reactants,
-                "products": [target_smiles]
+                "products": products
             })
-            continue
-
-        # ---- Case 2: match leftover to product combinations
-        key = tuple(vec.tolist())
-
-        if key not in combo_lookup:
-            continue
-
-        prod_idx = combo_lookup[key]
-        product_combo = combo_names[prod_idx]
-
-        # ---- Control explosion: limit product size
-        if len(product_combo) > max_product_r:
-            continue
-
-        products = [target_smiles] + product_combo
-
-        solutions.append({
-            "reactants": reactants,
-            "products": products
-        })
 
     return solutions
 
 
 # ENERGY CALCULATIONS
 def calculate_hr(solutions, target_energy, json_data, target_smiles):
-    """Calculate reaction energies for candidate isodesmic reactions.
+    """Calculate reaction energies for candidate reactions.
 
     The reaction energy is calculated as:
 
@@ -748,7 +953,7 @@ def filter_and_average(solutions):
 
 
 # CSV UPDATE
-def update_csv_with_results(csv_path, results):
+def update_csv_with_results(csv_path, results, reaction_type="isodesmic"):
     """Update the target CSV with enthalpy results.
 
     Adds or updates the following columns:
@@ -764,13 +969,13 @@ def update_csv_with_results(csv_path, results):
         Results keyed by CID. Each value should contain `Hf_kJmol` and
         `Hf_spread_kJmol`.
     """
-    df = pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
 
     target_id_col = find_target_id_column(df)
 
     print(f"[INFO] Updating CSV using target ID column: {target_id_col}")
 
-    df[target_id_col] = df[target_id_col].astype(str).str.strip()
+
 
     hf_col = "Hf /kJmol-1"
     spread_col = "Hf_spread /kJmol-1"
@@ -786,6 +991,7 @@ def update_csv_with_results(csv_path, results):
         cid = str(row[target_id_col]).strip()
 
         if cid in results:
+            df.at[i, "Hf_reaction_type"] = reaction_type
             df.at[i, hf_col] = results[cid]["Hf_kJmol"]
             df.at[i, spread_col] = results[cid]["Hf_spread_kJmol"]
 
@@ -862,12 +1068,14 @@ def main():
     print(f"Reference CSV: {ref_csv_path}")
 
     # Load data
-    json_data = read_reference_csv(ref_csv_path)
+    print(f"Reaction type: {args.reaction_type}")
+    json_data = read_reference_csv(ref_csv_path, args.reaction_type)
 
     targets = read_target_mol(
         csv_path,
         optimised_dir,
         nrows=args.nrows,
+        reaction_type=args.reaction_type,
     )
 
     if not targets:
@@ -902,7 +1110,7 @@ def main():
     print("[LOOKUP] Building combo lookup...")
 
     combo_lookup = {
-        tuple(vec.tolist()): i
+        vec.tobytes(): i
         for i, vec in enumerate(combo_vecs)
     }
 
@@ -926,7 +1134,7 @@ def main():
             # Periodic save to free up RAM
             if idx % save_every == 0:
                 print(f"\n[CHECKPOINT] Writing results at step {idx}...", flush=True)
-                update_csv_with_results(csv_path, results)
+                update_csv_with_results(csv_path, results, args.reaction_type)
                 results.clear()
                 print("[CHECKPOINT] CSV updated.", flush=True)
 
@@ -947,7 +1155,7 @@ def main():
             collect(pool.imap_unordered(process_target, tasks, chunksize=1))
 
     # Final save
-    update_csv_with_results(csv_path, results)
+    update_csv_with_results(csv_path, results, args.reaction_type)
 
     print("\nDone.")
     print(f"Processed targets: {len(targets)}")
