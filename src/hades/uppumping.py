@@ -1,3 +1,4 @@
+import pandas as pd
 import argparse
 import subprocess
 import uuid
@@ -117,9 +118,8 @@ def main():
             script,
             cwd=unknowns_dir
         )
-
     # ---------------------------------------------------------
-    # 3. Predict/write impact sensitivity back to original CSV
+    # 3. Calculate impact sensitivity and update original CSV
     # ---------------------------------------------------------
 
     plotting_script = os.path.join(
@@ -127,17 +127,57 @@ def main():
         "unknown_plotting.py"
     )
 
+    metric_csv = os.path.join(
+        os.path.dirname(input_csv),
+        f"{input_stem}_{uuid.uuid4().hex}_metric.csv"
+    )
+
     run_script(
         [
             sys.executable,
             plotting_script,
             "-i", raw_csv,
-            "-o", input_csv
+            "-o", metric_csv
         ],
-        "tmp_unknown_plotting.py",
+        "unknown_plotting.py",
         cwd=unknowns_dir
     )
 
+    # Read original CSV without changing existing values
+    df = pd.read_csv(input_csv, dtype=str, keep_default_na=False)
 
-if __name__ == "__main__":
-    main()
+    # Read calculated metrics
+    metrics = pd.read_csv(metric_csv, dtype=str, keep_default_na=False)
+
+    # Identify molecule identifier column
+    id_column = next(
+        (col for col in ["FILENAME", "CID", "molecule", "MOLECULE"]
+         if col in df.columns),
+        None
+    )
+
+    if id_column is None:
+        raise ValueError("No molecule identifier column found.")
+
+    # Map calculated metrics to molecule identifiers
+    metrics["molecule"] = metrics["molecule"].str.strip()
+
+    metric_map = metrics.set_index("molecule")["metric"]
+
+    new_metrics = df[id_column].str.strip().map(metric_map)
+
+    # Append metric column or update existing values
+    if "metric" in df.columns:
+        df["metric"] = new_metrics.fillna(df["metric"])
+    else:
+        df["metric"] = new_metrics.fillna("")
+
+    # Safely replace original CSV
+    temp_csv = f"{metric_csv}.tmp"
+    df.to_csv(temp_csv, index=False)
+    os.replace(temp_csv, input_csv)
+
+    print(f"\nUpdated metrics for {new_metrics.notna().sum():,}/{len(df):,} molecules.")
+
+    # Remove temporary metric CSV
+    os.remove(metric_csv)
