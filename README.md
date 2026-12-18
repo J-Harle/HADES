@@ -110,7 +110,7 @@ Relative CSV paths resolve from the directory where you launch HADES. For exampl
 
 ## Licence
 
-HADES is distributed under the [MIT Licence](LICENSE).
+HADES is licensed under the [Creative Commons Attribution-NonCommercial 4.0 International Licence (CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/). See [LICENSE](LICENSE) for the full terms.
 
 ## Credits
 
