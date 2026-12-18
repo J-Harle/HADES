@@ -108,11 +108,6 @@ Relative CSV paths resolve from the directory where you launch HADES. For exampl
 
 - Add calculator and MACE model-size selection for geometry optimisation, frequencies and enthalpies of formation.
 
-<<<<<<< HEAD
-## Licence
-
-HADES is licensed under the [Creative Commons Attribution-NonCommercial 4.0 International Licence (CC BY-NC 4.0)](https://creativecommons.org/licenses/by-nc/4.0/). See [LICENSE](LICENSE) for the full terms.
-=======
 ## Authors and acknowledgements
 
 HADES was developed by Joshua T. Harle under the supervision
