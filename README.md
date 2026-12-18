@@ -113,7 +113,6 @@ Relative CSV paths resolve from the directory where you launch HADES. For exampl
 HADES was developed by Joshua T. Harle under the supervision
 of Dr Adam A. L. Michalchuk, School of Chemistry, University
 of Birmingham.
->>>>>>> 87600a6 (Update README.md acknowledgement)
 
 ## Credits
 
