@@ -181,3 +181,6 @@ def main():
 
     # Remove temporary metric CSV
     os.remove(metric_csv)
+
+if __name__ == "__main__":
+    main()

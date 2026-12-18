@@ -544,9 +544,12 @@ def calculate_isodesmic_eof(
     )
 
     if not solutions:
-        raise RuntimeError(
-            f"No isodesmic reactions found for {smiles}"
-        )
+        print(f"[HADES] No isodesmic reactions found for {smiles}", flush=True)
+        return {
+            "hf_kj_mol": None,
+            "hf_spread_kj_mol": None,
+            "n_isodesmic_reactions": 0,
+        }
 
     calculate_hr(
         solutions=solutions,
@@ -564,10 +567,12 @@ def calculate_isodesmic_eof(
     mean_hf, spread, filtered = filter_and_average(solutions)
 
     if mean_hf is None or not filtered:
-        raise RuntimeError(
-            "No isodesmic reactions passed the reaction-energy "
-            f"filter for {smiles}"
-        )
+        print(f"[HADES] No usable isodesmic reactions after filtering for {smiles}", flush=True)
+        return {
+            "hf_kj_mol": None,
+            "hf_spread_kj_mol": None,
+            "n_isodesmic_reactions": 0,
+        }
 
     return {
         "hf_kj_mol": mean_hf * HARTREE_TO_KJMOL,
@@ -734,10 +739,11 @@ def calculate_properties(
             f"Density prediction failed for {canonical_smiles}"
         )
 
-    detonation_data = calc_gas_products(detonation_data)
-    detonation_data = calc_phi(detonation_data)
-    detonation_data = det_v(detonation_data)
-    detonation_data = det_p(detonation_data)
+    if eof_result["hf_kj_mol"] is not None:
+        detonation_data = calc_gas_products(detonation_data)
+        detonation_data = calc_phi(detonation_data)
+        detonation_data = det_v(detonation_data)
+        detonation_data = det_p(detonation_data)
 
     # --------------------------------------------------------
     # UPPUMPING impact-sensitivity metric
@@ -790,6 +796,10 @@ def calculate_properties(
         "max_reactants": int(max_reactants),
         "max_products": int(max_products),
     }
+
+    # Allow later runs to retry missing enthalpies.
+    if result["hf_kj_mol"] is None:
+        return dict(result)
 
     molecule_directory.mkdir(parents=True, exist_ok=True)
 
